@@ -11,6 +11,7 @@ import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 export const info = {
     id: 'bg-gen',
@@ -18,7 +19,7 @@ export const info = {
     description: 'Keeps generations running on the server when the browser disconnects, and lets the page resume or collect the result later.',
 };
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const LOG = '[bg-gen]';
 const DATA_DIR = path.join(import.meta.dirname, 'data');
 const ALLOWED_TARGETS = new Set([
@@ -38,6 +39,10 @@ const AUX_TTL_MS = 15 * 60_000;
 const ACKED_GRACE_MS = 2 * 60_000;
 const AUX_DETACHED_ABORT_MS = 5 * 60_000;
 const MAX_RUNTIME_MS = 3 * 3600_000;
+/** 只用来找结束原因：单行（未换行的部分）超过这个长度就不再缓存 */
+const MAX_INSPECT_LINE = 8 * 1024 * 1024;
+/** 非流式响应体不超过这个大小时，结束后整体解析一次 */
+const MAX_INSPECT_JSON = 8 * 1024 * 1024;
 
 // 回环请求用独立的普通 Agent：SillyTavern 的私有地址过滤会替换全局 Agent（agent:false 也会继承它），
 // 而这里访问的是 SillyTavern 自己，不属于需要拦截的外部请求。
@@ -73,6 +78,19 @@ let sweepTimer = null;
  * @property {number} ackedAt
  * @property {http.ClientRequest|null} upstream
  * @property {Set<() => void>} listeners
+ * @property {string|null} source  请求的来源（chat_completion_source / api_type），只用于日志
+ * @property {string|null} model
+ * @property {Inspector|null} inspect
+ * @property {Outcome|null} outcome  上游回复是怎么结束的
+ */
+
+/**
+ * @typedef {object} Outcome
+ * @property {'claude'|'openai'|'gemini'|null} format
+ * @property {string|null} stop   原始结束原因（stop_reason / finish_reason / finishReason）
+ * @property {string|null} error  流里或响应里的错误
+ * @property {boolean} ended      收到了结束标记（Claude message_stop、OpenAI [DONE]、Gemini finishReason）
+ * @property {'ok'|'max_tokens'|'refusal'|'filtered'|'context'|'error'|'incomplete'|'other'|'aborted'|'unknown'} code
  */
 
 // ------------------------------------------------------------------ helpers
@@ -117,6 +135,7 @@ function publicStatus(job) {
         createdAt: job.createdAt,
         headAt: job.headAt,
         finishedAt: job.finishedAt,
+        outcome: job.outcome,
         meta: job.meta,
     };
 }
@@ -144,11 +163,213 @@ function newJob({ id, handle, meta, target, createdAt = Date.now() }) {
         claimedAt: 0,
         upstream: null,
         listeners: new Set(),
+        source: null,
+        model: null,
+        inspect: newInspector(),
+        outcome: null,
     };
+}
+
+// ------------------------------------------------------------------ outcome (why did the upstream reply end?)
+//
+// SillyTavern 自己不处理返回流里的结束原因：Claude 中途发来 error 事件、stop_reason 是 max_tokens / refusal、
+// 或者连接在中途断开，页面都只会默默留下半截内容。这里边转发边解析流，记下回复是怎么结束的。
+
+const CLAUDE_EVENT = /^(message_start|message_delta|message_stop|content_block_start|content_block_delta|content_block_stop|ping|error)$/;
+const CLAUDE_OK = new Set(['end_turn', 'stop_sequence', 'tool_use']);
+const OPENAI_OK = new Set(['stop', 'end_turn', 'stop_sequence', 'eos', 'eos_token', 'end', 'complete', 'completed', 'tool_calls', 'tool_use', 'function_call']);
+const GEMINI_FILTER = new Set(['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION', 'IMAGE_SAFETY', 'LANGUAGE']);
+
+/**
+ * @typedef {object} Inspector
+ * @property {StringDecoder} decoder
+ * @property {string} tail
+ * @property {boolean} sse
+ * @property {Outcome['format']} format
+ * @property {string|null} stop
+ * @property {string|null} error
+ * @property {boolean} ended
+ * @property {boolean} blocked
+ */
+
+/** @returns {Inspector} */
+function newInspector() {
+    return { decoder: new StringDecoder('utf8'), tail: '', sse: false, format: null, stop: null, error: null, ended: false, blocked: false };
+}
+
+function describeError(error) {
+    if (!error) return null;
+    if (typeof error === 'string') return error.slice(0, 300);
+    if (typeof error !== 'object') return 'error';
+    const kind = error.type || error.code || error.status || '';
+    const message = typeof error.message === 'string' ? error.message : '';
+    return [kind, message].filter(Boolean).join(': ').slice(0, 300) || 'error';
+}
+
+/** @param {Inspector} ins */
+function noteObject(ins, obj) {
+    if (!obj || typeof obj !== 'object') return;
+    // Claude（Anthropic Messages 流式事件；非流式时为 type: message）
+    if (typeof obj.type === 'string' && (CLAUDE_EVENT.test(obj.type) || (obj.type === 'message' && 'stop_reason' in obj))) {
+        ins.format = 'claude';
+        if (obj.type === 'message_delta' && obj.delta?.stop_reason) ins.stop = String(obj.delta.stop_reason);
+        else if (obj.type === 'message_stop') ins.ended = true;
+        else if (obj.type === 'error') ins.error = describeError(obj.error) || 'error';
+        else if (obj.type === 'message' && obj.stop_reason) {
+            ins.stop = String(obj.stop_reason);
+            ins.ended = true;
+        }
+        return;
+    }
+    if (obj.error) ins.error = describeError(obj.error);
+    // OpenAI 兼容（含 OpenRouter、各类中转、Text Completion 后端）
+    if (Array.isArray(obj.choices)) {
+        ins.format ??= 'openai';
+        for (const choice of obj.choices) {
+            if (choice?.finish_reason) ins.stop = String(choice.finish_reason);
+        }
+    }
+    // Gemini
+    if (Array.isArray(obj.candidates)) {
+        ins.format ??= 'gemini';
+        for (const candidate of obj.candidates) {
+            if (candidate?.finishReason) {
+                ins.stop = String(candidate.finishReason);
+                ins.ended = true;
+            }
+        }
+    }
+    if (obj.promptFeedback?.blockReason) {
+        ins.format ??= 'gemini';
+        ins.stop = String(obj.promptFeedback.blockReason);
+        ins.blocked = true;
+    }
+}
+
+/** @param {Inspector} ins */
+function inspectLine(ins, raw) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!line.startsWith('data:')) return;
+    ins.sse = true;
+    const data = line.slice(5).trim();
+    if (!data) return;
+    if (data === '[DONE]') {
+        ins.format ??= 'openai';
+        ins.ended = true;
+        return;
+    }
+    // 内容增量占了绝大多数行：先粗筛，不必每行都 JSON.parse（正文里的引号是转义过的，不会误中）
+    if (data.includes('"type":"content_block_delta"')) {
+        ins.format = 'claude';
+        return;
+    }
+    let obj;
+    try {
+        obj = JSON.parse(data);
+    } catch {
+        return;
+    }
+    noteObject(ins, obj);
+}
+
+function inspectChunk(job, chunk) {
+    const ins = job.inspect;
+    if (!ins) return;
+    const text = ins.tail + ins.decoder.write(chunk);
+    let start = 0;
+    for (let nl = text.indexOf('\n'); nl !== -1; nl = text.indexOf('\n', start)) {
+        inspectLine(ins, text.slice(start, nl));
+        start = nl + 1;
+    }
+    ins.tail = text.slice(start);
+    // 非流式响应（一整块 JSON）不按行缓存，结束后整体解析
+    if (ins.tail.length > MAX_INSPECT_LINE || (!ins.sse && ins.tail.length > 64 * 1024 && !ins.tail.startsWith('data:'))) ins.tail = '';
+}
+
+/** @returns {Outcome['code']} */
+function classify(ins) {
+    if (ins.error) return 'error';
+    const stop = ins.stop;
+    switch (ins.format) {
+        case 'claude':
+            if (!stop) return ins.ended ? 'ok' : 'incomplete';
+            if (CLAUDE_OK.has(stop)) return 'ok';
+            if (stop === 'max_tokens') return 'max_tokens';
+            if (stop === 'refusal') return 'refusal';
+            if (stop === 'model_context_window_exceeded') return 'context';
+            return 'other';
+        case 'openai': {
+            // 很多 OpenAI 兼容接口根本不发 finish_reason：没有就当正常，只标出明确的异常
+            const value = String(stop || '').toLowerCase();
+            if (!value || OPENAI_OK.has(value)) return 'ok';
+            if (['length', 'max_tokens', 'model_length'].includes(value)) return 'max_tokens';
+            if (['content_filter', 'safety'].includes(value)) return 'filtered';
+            if (value === 'refusal') return 'refusal';
+            if (value === 'error') return 'error';
+            return 'other';
+        }
+        case 'gemini':
+            if (!stop || stop === 'STOP' || stop === 'FINISH_REASON_UNSPECIFIED') return ins.blocked ? 'filtered' : 'ok';
+            if (stop === 'MAX_TOKENS') return 'max_tokens';
+            if (GEMINI_FILTER.has(stop) || ins.blocked) return 'filtered';
+            return 'other';
+        default:
+            return 'unknown';
+    }
+}
+
+/** @returns {Outcome|null} */
+function buildOutcome(job, state) {
+    const ins = job.inspect;
+    job.inspect = null;
+    if (!ins) return null;
+    try {
+        inspectLine(ins, ins.tail + ins.decoder.end());
+        if (!ins.sse && job.length > 0 && job.length <= MAX_INSPECT_JSON && job.head?.status < 400) {
+            try { noteObject(ins, JSON.parse(Buffer.concat(job.chunks).toString('utf8'))); } catch { /* 不是 JSON */ }
+        }
+    } catch (error) {
+        console.warn(LOG, 'outcome inspection failed', error.message);
+    }
+    return {
+        format: ins.format,
+        stop: ins.stop,
+        error: ins.error,
+        ended: ins.ended,
+        code: state === 'aborted' ? 'aborted' : classify(ins),
+    };
+}
+
+function formatDuration(ms) {
+    const secs = Math.max(0, Math.round(ms / 1000));
+    return secs >= 60 ? `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, '0')}s` : `${secs}s`;
+}
+
+/** 每个任务结束时在 SillyTavern 日志里写一行：谁、哪个模型、用了多久、怎么结束的（不含提示词或回复内容） */
+function logOutcome(job) {
+    const o = job.outcome;
+    const who = [job.handle, job.kind, [job.source, job.model].filter(Boolean).join('/')].filter(Boolean).join(' ');
+    const parts = [
+        `${job.state}${job.error ? ` (${job.error})` : ''}`,
+        job.head ? `HTTP ${job.head.status}` : null,
+        formatDuration((job.finishedAt || Date.now()) - job.createdAt),
+        `${(job.length / 1024).toFixed(1)} KB`,
+    ].filter(Boolean);
+    let line = `${LOG} ${who}: ${parts.join(', ')}`;
+    if (o) {
+        const why = [o.stop && `stop=${o.stop}`, o.error && `error=${o.error}`, o.format === 'claude' && !o.ended && 'no message_stop'].filter(Boolean);
+        line += ` → ${o.code}${why.length ? ` (${why.join(', ')})` : ''}`;
+    }
+    const abnormal = o && !['ok', 'unknown', 'aborted'].includes(o.code);
+    (abnormal ? console.warn : console.log)(line);
 }
 
 function append(job, chunk) {
     if (job.state !== 'running') return;
+    try { inspectChunk(job, chunk); } catch (error) {
+        console.warn(LOG, 'outcome inspection disabled for', job.id, error.message);
+        job.inspect = null;
+    }
     job.chunks.push(chunk);
     job.length += chunk.length;
     if (job.length > MAX_JOB_BYTES) {
@@ -173,6 +394,8 @@ function finish(job, state, error = null) {
         job.chunks.push(body);
         job.length += body.length;
     }
+    job.outcome = buildOutcome(job, state);
+    logOutcome(job);
     notify(job);
     if (job.kind === 'main' && !job.acked && state !== 'aborted') {
         persist(job).catch(err => console.warn(LOG, 'persist failed', err));
@@ -202,6 +425,9 @@ async function persist(job) {
         state: job.state,
         head: job.head,
         error: job.error,
+        outcome: job.outcome,
+        source: job.source,
+        model: job.model,
         body: Buffer.concat(job.chunks).toString('base64'),
     };
     const file = jobFile(job);
@@ -246,6 +472,10 @@ function ensureUserLoaded(handle) {
             job.headAt = record.headAt ?? record.finishedAt;
             job.finishedAt = record.finishedAt;
             job.error = record.error;
+            job.outcome = record.outcome ?? null;
+            job.source = record.source ?? null;
+            job.model = record.model ?? null;
+            job.inspect = null;
             job.chunks = body.length ? [body] : [];
             job.length = body.length;
             job.owner = null; // 原页面早已不在
@@ -267,6 +497,9 @@ function forwardHeaders(incoming) {
 }
 
 function startUpstream(job, req, payload) {
+    const source = payload.chat_completion_source ?? payload.api_type ?? null;
+    job.source = typeof source === 'string' ? source.slice(0, 40) : null;
+    job.model = typeof payload.model === 'string' ? payload.model.slice(0, 80) : null;
     const body = Buffer.from(JSON.stringify(payload));
     const local = String(req.socket.localAddress || '');
     const host = local.includes(':') && !local.startsWith('::ffff:') ? '::1' : '127.0.0.1';

@@ -17,7 +17,7 @@ git clone https://github.com/SAOCSB/SillyTavern-BackgroundGen-Server
 enableServerPlugins: true
 ```
 
-重启 SillyTavern，日志出现 `[bg-gen] v1.0.0 ready` 即加载成功。然后安装前端扩展 [SillyTavern-BackgroundGen](https://github.com/SAOCSB/SillyTavern-BackgroundGen)。
+重启 SillyTavern，日志出现 `[bg-gen] v1.1.0 ready` 即加载成功。然后安装前端扩展 [SillyTavern-BackgroundGen](https://github.com/SAOCSB/SillyTavern-BackgroundGen)。
 
 如果 `config.yaml` 里 `enableServerPluginsAutoUpdate` 为 `true`（默认值），SillyTavern 每次启动都会自动拉取本插件的更新。
 
@@ -35,6 +35,21 @@ enableServerPlugins: true
 | `POST /ack/:id` | 确认结果已写入聊天，删除缓存 |
 | `POST /abort/:id` | 停止任务 |
 | `GET /health` | 健康检查 |
+
+### 结束原因（v1.1.0 起）
+
+SillyTavern 自己不处理返回流里的结束原因：上游中途报错、达到长度上限、被模型或接口拦截时，页面只会默默留下半截内容。插件会边转发边解析返回流（不改动任何字节），在每个任务结束时：
+
+- 在 SillyTavern 日志里写一行结果（只有用户、来源 / 模型、耗时、大小和结束原因，不含提示词或回复内容），异常结束用 `console.warn`：
+
+  ```
+  [bg-gen] default-user main claude/claude-opus-4-8: done, HTTP 200, 4m42s, 52.1 KB → refusal (stop=refusal)
+  [bg-gen] default-user main claude/claude-opus-4-8: done, HTTP 200, 0s, 1.3 KB → error (error=overloaded_error: Overloaded, no message_stop)
+  ```
+
+- 在 `/status`、`/jobs` 的结果里附上 `outcome`：`{ format, stop, error, ended, code }`，前端扩展据此提示原因。`code` 取值：`ok`、`max_tokens`、`refusal`、`filtered`、`context`、`error`、`incomplete`（Claude 流没有收到 `message_stop`）、`other`、`aborted`（用户停止）、`unknown`。
+
+能识别 Claude（Anthropic Messages）、OpenAI 兼容格式和 Gemini 的流式返回。非流式的 Claude 请求，SillyTavern 返回时已经去掉了 `stop_reason`，这种情况只能识别出明确的报错。
 
 ## 数据与安全
 
